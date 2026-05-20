@@ -32,6 +32,9 @@ input bool   InpDebug          = true;                                // Verbose
 
 CTrade trade;
 long   g_lastPollMs = 0;
+long   g_lastLicenseCheckMs = 0;
+bool   g_licenseInvalid = false;
+string g_licenseStatus = "";
 string g_commentPrefix = "m:"; // master_ticket marker in customer position comment
 
 //+------------------------------------------------------------------+
@@ -44,7 +47,10 @@ int OnInit() {
               InpSymbol, InpMagic, InpBaseUrl, InpPollSeconds);
   if(StringLen(InpEaApiKey) < 10) {
     Print("ERROR: InpEaApiKey not set. EA will idle.");
+    g_licenseInvalid = true;
+    g_licenseStatus = "missing_key";
   }
+  ValidateLicense(true); // force initial check
   return INIT_SUCCEEDED;
 }
 
@@ -52,6 +58,15 @@ void OnDeinit(const int reason) { EventKillTimer(); }
 
 void OnTimer() {
   long nowMs = (long)(GetTickCount64());
+  // Re-validate license every 6h. Failures are tolerated (network blip won't kill EA).
+  ValidateLicense(false);
+  if(g_licenseInvalid) {
+    if(g_lastPollMs == 0 || (nowMs - g_lastPollMs) > 60000) {
+      g_lastPollMs = nowMs;
+      PrintFormat("EA idle: license %s", g_licenseStatus);
+    }
+    return;
+  }
   if(g_lastPollMs != 0 && (nowMs - g_lastPollMs) < (long)InpPollSeconds*1000) return;
   g_lastPollMs = nowMs;
   PollAndMirror();
@@ -64,6 +79,67 @@ string Trim(const string s) {
   string t = s;
   StringTrimLeft(t); StringTrimRight(t);
   return t;
+}
+
+//+------------------------------------------------------------------+
+//| HTTP POST JSON with X-API-Key — returns response body            |
+//+------------------------------------------------------------------+
+string HttpPostJson(const string url, const string jsonBody) {
+  uchar data[]; int len = StringLen(jsonBody);
+  ArrayResize(data, len);
+  StringToCharArray(jsonBody, data, 0, len);
+  uchar result[]; string resp_headers;
+  string headers = "Content-Type: application/json\r\nX-API-Key: " + InpEaApiKey + "\r\n";
+  ResetLastError();
+  int code = WebRequest("POST", url, headers, 8000, data, result, resp_headers);
+  if(code < 0) {
+    if(InpDebug) PrintFormat("HTTP POST fail url=%s err=%d", url, GetLastError());
+    return "";
+  }
+  return CharArrayToString(result);
+}
+
+//+------------------------------------------------------------------+
+//| Validate license against the server. Re-checked every 6h.        |
+//| Network failures are tolerated (don't kill EA on flaky link).    |
+//+------------------------------------------------------------------+
+void ValidateLicense(const bool force) {
+  long nowMs = (long)(GetTickCount64());
+  if(!force && g_lastLicenseCheckMs != 0 && (nowMs - g_lastLicenseCheckMs) < 21600000) return; // 6h
+  g_lastLicenseCheckMs = nowMs;
+
+  if(StringLen(InpEaApiKey) < 10 || StringLen(InpBaseUrl) < 10) {
+    g_licenseInvalid = true;
+    g_licenseStatus = "missing_key";
+    return;
+  }
+
+  long login = AccountInfoInteger(ACCOUNT_LOGIN);
+  string srv = AccountInfoString(ACCOUNT_SERVER);
+  string body = "{";
+  body += "\"api_key\":\"" + InpEaApiKey + "\"";
+  body += ",\"magic\":" + (string)InpMagic;
+  body += ",\"account_login\":" + (string)login;
+  body += ",\"server\":\"" + srv + "\"";
+  body += "}";
+
+  string resp = HttpPostJson(InpBaseUrl + "/license/validate", body);
+  if(resp == "") return; // tolerate network failure
+
+  bool ok = (StringFind(resp, "\"ok\":true") >= 0);
+  string status = JsonString(resp, "status", "");
+
+  if(!ok && (status == "revoked" || status == "expired" || status == "unknown_key" || status == "magic_mismatch")) {
+    if(!g_licenseInvalid) PrintFormat("License INVALID: %s — EA will idle until renewed", status);
+    g_licenseInvalid = true;
+    g_licenseStatus = status;
+    return;
+  }
+  if(ok) {
+    if(g_licenseInvalid) PrintFormat("License OK again: %s", status);
+    g_licenseInvalid = false;
+    g_licenseStatus = status;
+  }
 }
 
 //+------------------------------------------------------------------+
@@ -215,26 +291,77 @@ double ScaleLot(const double masterLot, const double masterEq) {
 
 //+------------------------------------------------------------------+
 //| Open a mirror position for masterTicket with given dir/sl/tp/lot |
+//|                                                                  |
+//| First try: open WITH SL/TP in one call (99% of the time works).  |
+//| Fallback (invalid stops only): open without stops, then          |
+//| immediately PositionModify to set SL/TP with short retries.      |
+//| This avoids missing trades when price has moved close to the     |
+//| master's SL/TP at copy time.                                     |
 //+------------------------------------------------------------------+
 bool OpenMirrorPosition(const string masterTicket, const string dir, const double sl, const double tp, const double lot) {
   string comment = g_commentPrefix + masterTicket;
   trade.SetExpertMagicNumber(InpMagic);
+
+  // First attempt: full SL/TP at open
   bool ok;
-  if(dir == "BUY") {
-    ok = trade.Buy(lot, InpSymbol, 0.0, sl, tp, comment);
-  } else if(dir == "SELL") {
-    ok = trade.Sell(lot, InpSymbol, 0.0, sl, tp, comment);
-  } else {
+  if(dir == "BUY")      ok = trade.Buy(lot, InpSymbol, 0.0, sl, tp, comment);
+  else if(dir == "SELL") ok = trade.Sell(lot, InpSymbol, 0.0, sl, tp, comment);
+  else {
     if(InpDebug) PrintFormat("OpenMirror skip: unknown dir=%s", dir);
     return false;
   }
-  if(!ok) {
+
+  if(ok) {
+    PrintFormat("OpenMirror OK master=%s dir=%s lot=%.2f sl=%.2f tp=%.2f -> ticket=%I64u",
+                masterTicket, dir, lot, sl, tp, trade.ResultOrder());
+    return true;
+  }
+
+  uint rc = trade.ResultRetcode();
+
+  // Only fall back on TRADE_RETCODE_INVALID_STOPS (10016) — other errors
+  // (no money, market closed, etc.) shouldn't trigger no-stops opening.
+  if(rc != TRADE_RETCODE_INVALID_STOPS) {
     PrintFormat("OpenMirror FAIL master=%s dir=%s lot=%.2f sl=%.2f tp=%.2f ret=%d err=%d",
-                masterTicket, dir, lot, sl, tp, trade.ResultRetcode(), GetLastError());
+                masterTicket, dir, lot, sl, tp, rc, GetLastError());
     return false;
   }
-  PrintFormat("OpenMirror OK master=%s dir=%s lot=%.2f sl=%.2f tp=%.2f -> ticket=%I64u",
-              masterTicket, dir, lot, sl, tp, trade.ResultOrder());
+
+  if(InpDebug) PrintFormat("OpenMirror retry without stops (invalid stops) master=%s", masterTicket);
+
+  if(dir == "BUY")  ok = trade.Buy(lot, InpSymbol, 0.0, 0.0, 0.0, comment);
+  else              ok = trade.Sell(lot, InpSymbol, 0.0, 0.0, 0.0, comment);
+
+  if(!ok) {
+    PrintFormat("OpenMirror FAIL (no-stops fallback) master=%s ret=%d err=%d",
+                masterTicket, trade.ResultRetcode(), GetLastError());
+    return false;
+  }
+
+  ulong custTicket = trade.ResultOrder();
+  PrintFormat("OpenMirror OK (no-stops, modifying) master=%s -> ticket=%I64u", masterTicket, custTicket);
+
+  // Find the position ticket — Position uses POSITION_TICKET which equals
+  // the deal's order ticket in hedging mode (default for most retail brokers).
+  ulong posTicket = custTicket;
+
+  // Immediately modify SL/TP. Retry up to 5x with short backoff so the
+  // window without stops is < 1 second in normal conditions.
+  bool modOk = false;
+  for(int attempt = 0; attempt < 5; attempt++) {
+    if(trade.PositionModify(posTicket, sl, tp)) { modOk = true; break; }
+    uint mrc = trade.ResultRetcode();
+    if(InpDebug) PrintFormat("PositionModify attempt %d failed ret=%d err=%d",
+                              attempt + 1, mrc, GetLastError());
+    Sleep(200);
+  }
+  if(modOk) {
+    PrintFormat("SL/TP set on no-stops mirror master=%s cust=%I64u sl=%.2f tp=%.2f",
+                masterTicket, posTicket, sl, tp);
+  } else {
+    PrintFormat("WARNING: opened mirror WITHOUT stops, modify failed 5x. master=%s cust=%I64u sl=%.2f tp=%.2f — will keep retrying in PollAndMirror",
+                masterTicket, posTicket, sl, tp);
+  }
   return true;
 }
 
