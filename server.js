@@ -3175,7 +3175,11 @@ app.post("/ea/status", async (req, res) => {
     const symbol = body?.symbol != null ? String(body.symbol).toUpperCase() : "";
 
     const has_position = body?.has_position === true || body?.has_position === 1 || body?.has_position === "1";
-    const tickets = Array.isArray(body?.tickets) ? body.tickets.map((x) => String(x)) : [];
+    // Preserve rich ticket objects ({ticket,dir,lot,entry,sl,tp,profit,magic}) sent
+    // by master EA. Old EAs sent ["12345"] strings — those still pass through.
+    const tickets = Array.isArray(body?.tickets)
+      ? body.tickets.map((x) => (x && typeof x === "object" ? x : { ticket: String(x) }))
+      : [];
     const equity = body?.equity != null ? Number(body.equity) : null;
     const balance = body?.balance != null ? Number(body.balance) : null;
 
@@ -3241,18 +3245,18 @@ app.post("/ea/status", async (req, res) => {
     }
 
     // --- Auto-close: if EA reports no position but there's an active signal, close it ---
-    // Apply the same 30s spurious-close guard as /signal/closed: if the signal
-    // was just created, the EA's "no position" status is almost certainly a
-    // race against the open (status arrived before the master EA registered the
-    // new position internally). Don't kill the broadcast in that window.
+    // Only the account that OWNS the signal (i.e. the master that created it) can
+    // auto-close it via its own has_position=false. A follower account reporting
+    // has_position=false is normal (they haven't copied yet) and must NEVER kill
+    // the master's broadcast — that bug made every signal die ~30s after open.
     let auto_closed = null;
     if (!has_position && db) {
       try {
         const activeRows = await db.execute({
           sql: `SELECT id, symbol, direction, created_at_ms FROM signals
-                WHERE status = 'active' AND symbol = ?
+                WHERE status = 'active' AND symbol = ? AND account_login = ?
                 ORDER BY created_at_ms DESC LIMIT 1`,
-          args: [symbol || "XAUUSD"],
+          args: [symbol || "XAUUSD", String(account_login)],
         });
         const activeSignal = activeRows.rows?.[0];
         if (activeSignal && (Date.now() - Number(activeSignal.created_at_ms || 0)) < 30000) {
@@ -3526,6 +3530,97 @@ app.get("/ea/close-pending", async (req, res) => {
     return res.json({ ok: true, count: closes.length, closes });
   } catch (e) {
     return res.status(500).json({ ok: false, error: "close_pending_failed", message: String(e?.message || e) });
+  }
+});
+
+// GET /copier/master-state?symbol=XAUUSD
+//
+// Mirror-mode endpoint. Returns the master account's current open positions
+// (rich tickets) + equity/balance. The customer EA polls this every few seconds
+// and mirrors the master's positions 1:1 (lot scaled to customer equity).
+//
+// No "signal" lifecycle, no TTL, no auto-close — the customer just reflects
+// whatever the master currently has open. If a position is in the list, hold
+// it; if it disappears, close it.
+//
+// Auth: customer EA sends X-API-Key (their license api_key). Master EA also
+// allowed via the global EA_API_KEY so internal tooling can call it.
+app.get("/copier/master-state", async (req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  try {
+    const apiKey = req.header("x-api-key") || "";
+    if (!(await isAuthorizedEaApiKey(apiKey))) {
+      return res.status(401).json({ ok: false, error: "unauthorized" });
+    }
+
+    const symbol = req.query.symbol != null
+      ? String(req.query.symbol).toUpperCase()
+      : "XAUUSD";
+
+    const masterLogin = String(
+      process.env.MASTER_LOGIN || process.env.MAIN_ACCOUNT_LOGIN || "25330788"
+    ).trim();
+
+    const db = await getDb();
+    if (!db) return res.status(503).json({ ok: false, error: "db_unavailable" });
+
+    const rows = await db.execute({
+      sql:
+        "SELECT account_login, server, magic, symbol, has_position, tickets_json," +
+        " equity, balance, updated_at_ms" +
+        " FROM ea_positions" +
+        " WHERE account_login = ? AND symbol = ?" +
+        " ORDER BY updated_at_ms DESC LIMIT 1",
+      args: [masterLogin, symbol],
+    });
+    const r = rows.rows?.[0];
+    if (!r) {
+      return res.json({
+        ok: true,
+        master_login: masterLogin,
+        symbol,
+        has_position: false,
+        equity: null,
+        balance: null,
+        positions: [],
+        updated_at_ms: null,
+        stale: true,
+      });
+    }
+
+    let ticketsRaw = [];
+    try { ticketsRaw = JSON.parse(String(r.tickets_json || "[]")); } catch {}
+    const positions = (Array.isArray(ticketsRaw) ? ticketsRaw : [])
+      .map((t) => (t && typeof t === "object" ? t : { ticket: String(t) }))
+      .map((t) => ({
+        ticket: t.ticket != null ? String(t.ticket) : null,
+        dir: t.dir != null ? String(t.dir).toUpperCase() : null,
+        lot: t.lot != null && Number.isFinite(Number(t.lot)) ? Number(t.lot) : null,
+        entry: t.entry != null && Number.isFinite(Number(t.entry)) ? Number(t.entry) : null,
+        sl: t.sl != null && Number.isFinite(Number(t.sl)) ? Number(t.sl) : null,
+        tp: t.tp != null && Number.isFinite(Number(t.tp)) ? Number(t.tp) : null,
+      }))
+      .filter((p) => p.ticket && p.dir && p.lot && p.lot > 0);
+
+    const now = Date.now();
+    const updMs = r.updated_at_ms != null ? Number(r.updated_at_ms) : 0;
+    const stale = !updMs || (now - updMs) > 60 * 1000;
+
+    return res.json({
+      ok: true,
+      master_login: masterLogin,
+      server: String(r.server || ""),
+      symbol,
+      has_position: Number(r.has_position) === 1,
+      equity: r.equity != null ? Number(r.equity) : null,
+      balance: r.balance != null ? Number(r.balance) : null,
+      positions,
+      updated_at_ms: updMs || null,
+      stale,
+      now_ms: now,
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: String(e?.message || e) });
   }
 });
 
