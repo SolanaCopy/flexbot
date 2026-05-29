@@ -2404,6 +2404,52 @@ app.post("/signal/closed", async (req, res) => {
       args: [closed_at_ms, outcome, result, signal_id],
     });
 
+    // Mirror copier race fix: when a master broadcast closes (id format
+    // "m-<master_login>-<master_ticket>"), also remove that ticket from
+    // ea_positions.tickets_json for the master row. Without this, Mirror EAs
+    // polling /copier/master-state see the stale ticket for up to one full
+    // /ea/status throttle interval (~2.5 min) and re-open a duplicate
+    // micro-position right after their local TP/SL fill.
+    try {
+      const m = /^m-(\d+)-(\d+)$/.exec(signal_id);
+      if (m) {
+        const closedMasterLogin = m[1];
+        const closedTicket = m[2];
+        const posRow = await db.execute({
+          sql: "SELECT server, magic, tickets_json, equity, balance FROM ea_positions WHERE account_login=? AND symbol=? ORDER BY updated_at_ms DESC LIMIT 1",
+          args: [closedMasterLogin, dbSymbol],
+        });
+        const pr = posRow.rows?.[0];
+        if (pr) {
+          let tickets = [];
+          try { tickets = JSON.parse(String(pr.tickets_json || "[]")); } catch { tickets = []; }
+          if (Array.isArray(tickets) && tickets.length > 0) {
+            const before = tickets.length;
+            tickets = tickets.filter((t) => {
+              const tk = t && typeof t === "object" ? t.ticket : t;
+              return String(tk) !== String(closedTicket);
+            });
+            if (tickets.length !== before) {
+              await db.execute({
+                sql: "UPDATE ea_positions SET tickets_json=?, has_position=?, updated_at_ms=? WHERE account_login=? AND server=? AND magic=? AND symbol=?",
+                args: [
+                  JSON.stringify(tickets),
+                  tickets.length > 0 ? 1 : 0,
+                  Date.now(),
+                  closedMasterLogin,
+                  String(pr.server || ""),
+                  pr.magic != null ? Number(pr.magic) : 0,
+                  dbSymbol,
+                ],
+              });
+            }
+          }
+        }
+      }
+    } catch (eaPosErr) {
+      console.error("ea_positions_evict_on_close_failed", eaPosErr?.message || eaPosErr, { signal_id });
+    }
+
     return res.json({ ok: true, signal_id, posted: canBroadcast });
   } catch (e) {
     return res.status(500).json({ ok: false, error: "signal_closed_failed", message: String(e?.message || e) });
