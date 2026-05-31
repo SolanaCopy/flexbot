@@ -7284,75 +7284,73 @@ async function autoDailyPlanHandler(req, res) {
 app.post("/auto/daily/plan/run", autoDailyPlanHandler);
 app.get("/auto/daily/plan/run", autoDailyPlanHandler);
 
-// GET/POST /auto/market/open/run
 // Hype "market is opening" announcement for the Telegram group: nudges people
 // to (re)enable their EA and—if they're not in yet—to join before the action
-// starts. Meant to be fired by the same external cron stack as the other
-// /auto/* endpoints (e.g. just before the weekly Monday open or the daily
-// reopen after the broker break).
+// starts. Fired automatically by the internal scheduler at the weekly open
+// (Monday morning, Amsterdam) and also reachable via /auto/market/open/run.
 //
-// Optional query params:
+// De-duped per Amsterdam calendar day so it posts at most once a day, no matter
+// how often the scheduler or an external cron pokes it (unless force=true).
+async function _runMarketOpenAnnouncement({ symbol = "XAUUSD", chatId, force = false } = {}) {
+  const targetChat = chatId || process.env.TELEGRAM_CHAT_ID || "-1003611276978";
+
+  if (!force) {
+    const dayBucketMs = startOfDayMsInTz("Europe/Amsterdam");
+    const db = await getDb();
+    if (db && Number.isFinite(dayBucketMs)) {
+      const kind = "market_open";
+      const insertedAt = Date.now();
+      await db.execute({
+        sql: "INSERT OR IGNORE INTO ea_notifs (symbol,kind,ref_ms,created_at_ms) VALUES (?,?,?,?)",
+        args: [symbol, kind, dayBucketMs, insertedAt],
+      });
+      const chk = await db.execute({
+        sql: "SELECT created_at_ms FROM ea_notifs WHERE symbol=? AND kind=? AND ref_ms=?",
+        args: [symbol, kind, dayBucketMs],
+      });
+      const createdAt = chk.rows?.[0]?.created_at_ms != null ? Number(chk.rows[0].created_at_ms) : NaN;
+      const notify = Number.isFinite(createdAt) && createdAt === insertedAt;
+      if (!notify) return { ok: true, acted: false, reason: "dedup_day" };
+    } else {
+      // In-memory fallback when DB is unavailable: once per ~12h.
+      if (!globalThis.__flexbotOpenLast) globalThis.__flexbotOpenLast = new Map();
+      const last = globalThis.__flexbotOpenLast.get(symbol) || 0;
+      if (Date.now() - last < 12 * 60 * 60 * 1000) {
+        return { ok: true, acted: false, reason: "dedup_day_mem" };
+      }
+      globalThis.__flexbotOpenLast.set(symbol, Date.now());
+    }
+  }
+
+  // Public site for the "join now" CTA (overridable via env).
+  const joinUrl = (process.env.TELEGRAM_JOIN_URL || process.env.TELEGRAM_GROUP_LINK || "https://www.fxflexbot.com").trim();
+
+  const lines = [
+    `🟢 MARKET IS OPENING! 🟢`,
+    ``,
+    `The wait is over — Flexbot is locked and loaded 🚀`,
+    ``,
+    `⏰ EA on, VPS running? Perfect.`,
+    `📈 The first setups roll in as soon as the market moves.`,
+    ``,
+    `Not in yet? Jump in now before the action starts 👇`,
+    `👉 ${joinUrl}`,
+  ];
+
+  await tgSendMessage({ chatId: targetChat, text: lines.join("\n") });
+  return { ok: true, acted: true };
+}
+
+// GET/POST /auto/market/open/run
 //   ?chat_id=...  override target chat (debug / DM preview)
-//   ?force=1      skip the per-window de-dupe (manual test)
+//   ?force=1      skip the per-day de-dupe (manual test)
 async function autoMarketOpenHandler(req, res) {
   try {
     const symbol = req.query.symbol ? String(req.query.symbol).toUpperCase() : "XAUUSD";
-    const chatIdOverride = req.query.chat_id != null ? String(req.query.chat_id).trim() : "";
-    const chatId = chatIdOverride || process.env.TELEGRAM_CHAT_ID || "-1003611276978";
+    const chatId = req.query.chat_id != null ? String(req.query.chat_id).trim() : "";
     const force = String(req.query.force || "") === "1" || String(req.query.force || "").toLowerCase() === "true";
-
-    // De-dupe: post at most once per 3h window per symbol (the open fires once,
-    // but cron may retry / overlap). Skipped entirely when ?force=1.
-    if (!force) {
-      const openWindowMs = 3 * 60 * 60 * 1000;
-      const openBucketMs = Math.floor(Date.now() / openWindowMs) * openWindowMs;
-      const db = await getDb();
-      if (db) {
-        const kind = "market_open";
-        const insertedAt = Date.now();
-        await db.execute({
-          sql: "INSERT OR IGNORE INTO ea_notifs (symbol,kind,ref_ms,created_at_ms) VALUES (?,?,?,?)",
-          args: [symbol, kind, openBucketMs, insertedAt],
-        });
-        const chk = await db.execute({
-          sql: "SELECT created_at_ms FROM ea_notifs WHERE symbol=? AND kind=? AND ref_ms=?",
-          args: [symbol, kind, openBucketMs],
-        });
-        const createdAt = chk.rows?.[0]?.created_at_ms != null ? Number(chk.rows[0].created_at_ms) : NaN;
-        const notify = Number.isFinite(createdAt) && createdAt === insertedAt;
-        if (!notify) {
-          return res.json({ ok: true, acted: false, reason: "dedup_3h" });
-        }
-      } else {
-        // In-memory fallback when DB is unavailable.
-        if (!globalThis.__flexbotOpenLast) globalThis.__flexbotOpenLast = new Map();
-        const last = globalThis.__flexbotOpenLast.get(symbol) || 0;
-        if (Date.now() - last < openWindowMs) {
-          return res.json({ ok: true, acted: false, reason: "dedup_3h_mem" });
-        }
-        globalThis.__flexbotOpenLast.set(symbol, Date.now());
-      }
-    }
-
-    // Optional public group link for the "join now" CTA. Falls back to the
-    // /unlock instruction (which already works for members) when not set.
-    const joinUrl = (process.env.TELEGRAM_JOIN_URL || process.env.TELEGRAM_GROUP_LINK || "").trim();
-
-    const lines = [
-      `🟢 MARKT GAAT OPEN — ${symbol} 🟢`,
-      ``,
-      `Het wachten is voorbij: de markt opent zo en Flexbot staat klaar om te knallen. 🚀`,
-      ``,
-      `⏰ Zet je EA aan en check dat je VPS draait — je wilt de eerste setups niet missen.`,
-      `📈 Zodra de markt beweegt rollen de signalen binnen.`,
-      ``,
-      `Nog niet binnen? Dit is hét moment om er snel bij te zijn 👇`,
-      joinUrl ? `👉 ${joinUrl}` : `👉 DM de bot met /unlock om mee te doen.`,
-    ];
-    const text = lines.join("\n");
-
-    await tgSendMessage({ chatId, text });
-    return res.json({ ok: true, acted: true });
+    const r = await _runMarketOpenAnnouncement({ symbol, chatId, force });
+    return res.json(r);
   } catch (e) {
     return res.status(500).json({ ok: false, error: "auto_market_open_failed", message: String(e?.message || e) });
   }
@@ -11946,6 +11944,24 @@ async function main() {
     }
   }, 60 * 60 * 1000);
   console.log("[cron] referral winner scheduler armed (hourly on day-1 UTC)");
+
+  // Market-open announcement — fires once at the weekly open (Monday morning,
+  // Amsterdam) to nudge people to (re)enable their EA and join before the
+  // action starts. Checked every 5 min within the 00:10–01:30 window; the
+  // post itself is de-duped per Amsterdam day so it only goes out once.
+  setInterval(async () => {
+    try {
+      const { weekday, minutesOfDay } = inAmsterdamParts();
+      if (!weekday.startsWith("ma")) return;                 // Monday only
+      if (minutesOfDay < 10 || minutesOfDay > 90) return;    // 00:10–01:30 NL
+      if (marketBlockedNow().blocked) return;                // safety: only when open
+      const r = await _runMarketOpenAnnouncement({});
+      if (r?.acted) console.log("[cron] market-open announcement sent");
+    } catch (e) {
+      console.error("[cron] market-open announcement failed:", e?.message || e);
+    }
+  }, 5 * 60 * 1000);
+  console.log("[cron] market-open scheduler armed (Mon 00:10–01:30 Amsterdam)");
 
   const port = process.env.PORT || 3000;
   app.listen(port, "0.0.0.0", () => console.log("listening", port));
